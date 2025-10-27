@@ -1,0 +1,739 @@
+import os
+import pandas as pd
+from dotenv import load_dotenv
+from tkinter import simpledialog
+from tkinter import simpledialog, filedialog, messagebox, ttk
+import tkinter.font as tkFont
+import tkinter as tk
+from openpyxl import load_workbook
+import pdfplumber
+import re
+import subprocess
+import requests
+import json
+
+class FacturaExtractorApp:
+    def __init__(self, root):
+        # Cargar configuración desde .env
+        load_dotenv()
+        self.api_token = os.getenv("API_TOKEN")
+        self.api_endpoint_ruc = os.getenv("API_ENDPOINT_RUC")
+        self.api_endpoint_deuda = os.getenv("API_ENDPOINT_DEUDA")
+
+        # Inicializar ventana principal
+        self.root = root
+        self.root.state('zoomed')  # Maximiza la ventana
+        self.root.title("Extraer Datos de Factura")
+
+        # Variables de datos
+        self.df = pd.DataFrame()
+        self.df_empresas = None
+        self.cache_api = {}
+        self.datos_actuales = []
+        self.api_calls = {
+            "razon_social_emisor": 0,
+            "razon_social_receptor": 0,
+            "deuda_coactiva": 0,
+            "total_s": 0,
+            "registros": 0
+        }
+
+        # Rutas y carga inicial de empresas
+        self.empresas_file_path = os.path.join(os.getcwd(), 'empresas.xlsx')
+        if os.path.exists(self.empresas_file_path):
+            self.df_empresas = pd.read_excel(self.empresas_file_path)
+        else:
+            self.df_empresas = pd.DataFrame(columns=["RUC del Emisor", "Razón Social del Emisor"])
+            self.df_empresas.to_excel(self.empresas_file_path, index=False)
+
+        # Sesión HTTP reutilizable
+        self.session = requests.Session()
+
+        # Definir campos de la tabla
+        self.campos = [
+            "RUC del Emisor", "Razón Social del Emisor", "Fecha de Emisión",
+            "Razón Social del Receptor", "RUC del Receptor", "Importe Total",
+            "Número Correlativo", "Deuda Coactiva", "Total Deuda", "Registros"
+        ]
+
+        # Crear UI
+        self.crear_barra_superior()
+        self.crear_menu_superior()
+        self.crear_tabla_datos()
+
+        # Bindings para eliminar registros
+        # Tecla Supr para borrar filas seleccionadas
+        self.root.bind('<Delete>', self.eliminar_registros)
+        # Clic derecho en el Treeview para menú contextual
+        self.tree.bind('<Button-3>', self.mostrar_menu_contextual)
+
+    def eliminar_registros(self, event=None):
+            """
+            Elimina las filas seleccionadas del Treeview y recalcula totales y contadores.
+            Puede llamarse desde la tecla Supr o desde el menú contextual.
+            """
+            seleccion = self.tree.selection()
+            if not seleccion:
+                messagebox.showwarning("Eliminar", "No hay registros seleccionados.")
+                return
+
+            for item in seleccion:
+                self.tree.delete(item)
+
+            # Recalcular totales y registros
+            self.ordenar_y_sumar_importes()
+            self.api_calls["registros"] = len(self.tree.get_children())
+            self.actualizar_contadores()
+            
+    def mostrar_menu_contextual(self, event):
+        """
+        Muestra un menú contextual al hacer clic derecho sobre un elemento del Treeview.
+        """
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            self.tree.selection_set(iid)
+            if not hasattr(self, 'menu_contextual'):
+                self.menu_contextual = tk.Menu(self.root, tearoff=0)
+                self.menu_contextual.add_command(label="Eliminar", command=self.eliminar_registros)
+            self.menu_contextual.tk_popup(event.x_root, event.y_root)
+
+    def ordenar_por_columna(self, columna, reverse=False):
+            """
+            Ordena los elementos del Treeview por la columna indicada.
+            """
+            # Obtener pares (valor, item)
+            datos = [(self.tree.set(k, columna), k) for k in self.tree.get_children()]
+            # Intentar orden numérico primero
+            try:
+                datos.sort(key=lambda t: float(t[0].replace(',', '').replace('S/ ', '')), reverse=reverse)
+            except ValueError:
+                datos.sort(key=lambda t: t[0], reverse=reverse)
+            # Reubicar items según el nuevo orden
+            for index, (_, k) in enumerate(datos):
+                self.tree.move(k, '', index)
+            # Rebind para invertir el orden en el próximo clic
+            self.tree.heading(columna, command=lambda: self.ordenar_por_columna(columna, not reverse))
+
+    def crear_barra_superior(self):
+        """Crea una barra en la parte superior para mostrar los contadores en horizontal."""
+        frame_superior = tk.Frame(self.root, bg="#e0e0e0", padx=10, pady=5, relief="sunken", bd=2)
+        frame_superior.pack(fill=tk.X)
+
+        # Fuente en negrita
+        bold_font = ("Arial", 10,)
+
+        # Crear y mostrar los contadores en horizontal
+        self.contador_labels = {
+            "razon_social_emisor": tk.Label(frame_superior, text="Razón Social Emisor: 0", font=bold_font, bg="#e0e0e0"),
+            "razon_social_receptor": tk.Label(frame_superior, text="Razón Social Receptor: 0", font=bold_font, bg="#e0e0e0"),
+            "deuda_coactiva": tk.Label(frame_superior, text="Deuda Coactiva: 0", font=bold_font, bg="#e0e0e0"),
+            "total_s": tk.Label(frame_superior, text="Total (S/): 0", font=bold_font, bg="#e0e0e0"),
+            "registros": tk.Label(frame_superior, text="Registros: 0", font=bold_font, bg="#e0e0e0")
+        }
+
+        for key, label in self.contador_labels.items():
+            label.pack(side="left", padx=10, pady=2)
+
+    def actualizar_contadores(self):
+        """Actualiza los valores de los contadores en la interfaz."""
+        for key, label in self.contador_labels.items():
+            label.config(text=f"{key.replace('_', ' ').capitalize()}: {self.api_calls[key]}")
+
+    def actualizar_totales_por_empresa(self):
+        """Actualiza los totales de cada empresa en la barra de estado inferior."""
+        # Crear un diccionario para almacenar los totales por empresa
+        totales_empresas = {}
+
+        # Recorrer todos los registros del Treeview
+        for row in self.tree.get_children():
+            # Obtener los valores de la fila
+            valores = self.tree.item(row)["values"]
+            
+            # Extraer el RUC del receptor y el importe total
+            ruc_receptor = valores[self.campos.index("RUC del Receptor")]
+            importe_total = valores[self.campos.index("Importe Total")]
+            
+            # Convertir el importe a formato numérico, eliminando comas y "S/ "
+            try:
+                importe_total = float(importe_total.replace(",", "").replace("S/ ", ""))
+            except ValueError:
+                continue  # Si no se puede convertir, se omite la fila
+
+            # Acumular el importe total para cada RUC del receptor
+            if ruc_receptor in totales_empresas:
+                totales_empresas[ruc_receptor] += importe_total
+            else:
+                totales_empresas[ruc_receptor] = importe_total
+
+        # Mostrar los totales por empresa en la barra de estado
+        estado_texto = "Totales por empresa: "
+        for ruc, total in totales_empresas.items():
+            # Buscar el nombre de la empresa a partir del RUC (esto puede ser una consulta a tu DataFrame o una API)
+            razon_social = self.obtener_razon_social_emisor(ruc)  # Se puede optimizar con una cache de empresas
+            estado_texto += f"{razon_social}: S/ {total:,.2f} | "
+
+        # Actualizar la etiqueta de estado
+        self.estado_label.config(text=estado_texto)
+
+    def crear_menu_superior(self):
+        """Crea el menú superior."""
+        menubar = tk.Menu(self.root)
+
+        # Menú Archivo
+        menu_archivo = tk.Menu(menubar, tearoff=0)
+        menu_archivo.add_command(label="Abrir Archivos", command=self.abrir_archivos)
+        menu_archivo.add_command(label="Guardar Archivo", command=self.guardar_datos_actuales)
+        menu_archivo.add_separator()
+        menu_archivo.add_command(label="Salir", command=self.root.quit)
+        menubar.add_cascade(label="Archivo", menu=menu_archivo)
+
+        # Menú Configuración
+        menu_configuracion = tk.Menu(menubar, tearoff=0)
+        menu_configuracion.add_command(label="Modificar API", command=self.modificar_api)
+        menu_configuracion.add_command(label="Borrar Caché", command=self.borrar_cache)  # Nuevo botón
+        menubar.add_cascade(label="Configuración", menu=menu_configuracion)
+
+        # Menú Empresas
+        menu_empresas = tk.Menu(menubar, tearoff=0)
+        menu_empresas.add_command(label="Abrir Empresas.xlsx", command=self.mostrar_empresas)
+        menubar.add_cascade(label="Empresas", menu=menu_empresas)
+
+        self.root.config(menu=menubar)
+
+    # ═════════════ Helpers para RUC ═════════════
+    def _consultar_api_ruc(self, ruc: str) -> str:
+        """Consulta la API de RUC y devuelve la razón social del emisor."""
+        try:
+            url = f"{self.api_endpoint_ruc}{ruc}"
+            headers = {"Authorization": f"Bearer {self.api_token}"}
+            resp = self.session.get(url, headers=headers, timeout=10)
+            resp.raise_for_status()
+            razon_social = resp.json().get("data", {}).get("nombre_o_razon_social", "No disponible")
+            # estadísticas
+            self.api_calls["razon_social_emisor"] += 1
+            self.actualizar_contadores()
+            return razon_social
+        except requests.RequestException as exc:
+            messagebox.showerror("Error API", f"No se pudo consultar la API: {exc}")
+            return "Error en la consulta"
+
+    def _guardar_nueva_empresa(self, ruc: str, razon_social: str) -> None:
+        """Añade la empresa al DataFrame y la persiste en el Excel."""
+        nuevo = pd.DataFrame({"RUC del Emisor": [ruc],
+                            "Razón Social del Emisor": [razon_social]})
+        self.df_empresas = (
+            pd.concat([self.df_empresas, nuevo])
+            .drop_duplicates(subset="RUC del Emisor", keep="first")
+        )
+        try:
+            self.df_empresas.to_excel(self.empresas_file_path, index=False)
+        except Exception as exc:
+            messagebox.showerror("Error", f"No se pudo guardar empresas.xlsx: {exc}")
+
+    def borrar_cache(self):
+        """Limpia la caché de la API y reinicia el contador de llamadas."""
+        self.cache_api.clear()  # Limpiar caché
+        self.api_call_count = 0  # Reiniciar contador
+
+        # Mostrar mensaje de confirmación
+        messagebox.showinfo("Borrar Caché", "La caché y el contador de llamadas se han reiniciado correctamente.")
+
+    def crear_tabla_datos(self):
+        frame_tabla = ttk.Frame(self.root)
+        frame_tabla.pack(fill=tk.BOTH, expand=True)
+
+        self.tree = ttk.Treeview(frame_tabla, columns=self.campos, show='headings')
+        for campo in self.campos:
+            self.tree.heading(
+                campo,
+                text=campo,
+                command=lambda c=campo: self.ordenar_por_columna(c, False)
+            )    
+            self.tree.column(campo, minwidth=100, width=150, stretch=True)
+        self.tree.pack(fill=tk.BOTH, expand=True)
+
+        scrollbar_y = ttk.Scrollbar(frame_tabla, orient=tk.VERTICAL, command=self.tree.yview)
+        scrollbar_y.pack(side=tk.RIGHT, fill=tk.Y)
+        self.tree.configure(yscrollcommand=scrollbar_y.set)
+
+        self.total_label = tk.Label(self.root, text="Total Importe: S/ 0.00")
+        self.total_label.pack(pady=5)
+
+        self.registros_label = tk.Label(self.root, text="Registros: 0")
+        self.registros_label.pack(pady=5)
+
+        # Nueva etiqueta para mostrar la suma de "Total Deuda"
+        self.total_deuda_label = tk.Label(self.root, text="Total Deuda: S/ 0.00")
+        self.total_deuda_label.pack(pady=5)
+
+        # Etiqueta de estado de procesamiento
+        self.estado_label = tk.Label(self.root, text="Estado: Esperando acción...", anchor="w", bg="#e8f0fe", fg="#202124", font=("Segoe UI", 10, "italic"))
+        self.estado_label.pack(fill=tk.X, padx=10, pady=(5, 0))
+
+        # Barra de progreso
+        self.progress_bar = ttk.Progressbar(self.root, orient="horizontal", mode="determinate")
+        self.progress_bar.pack(fill=tk.X, padx=10, pady=(0, 10))
+
+        progress_style = ttk.Style()
+        progress_style.theme_use('default')
+        progress_style.configure(
+            "blue.Horizontal.TProgressbar",
+            troughcolor='#d6e0f0',   # color de fondo
+            background='#4a90e2',    # color de la barra en progreso
+            thickness=16,
+            bordercolor="#ffffff",
+            relief="flat"
+        )
+
+    def abrir_archivos(self):
+        archivos = filedialog.askopenfilenames(
+            title="Seleccionar Facturas",
+            filetypes=[("Archivos PDF", "*.pdf")]
+        )
+        if not archivos:
+            messagebox.showinfo("Información", "No se seleccionaron archivos.")
+            return
+
+        total = len(archivos)
+        self.progress_bar["maximum"] = total
+        self.progress_bar["value"] = 0
+        self.estado_label.config(text="Procesando archivos...")
+
+        self.datos_actuales = []
+
+        for idx, pdf in enumerate(archivos, 1):
+            self.estado_label.config(text=f"Procesando archivo {idx} de {total}...")
+            self.root.update_idletasks()  # Refresca la interfaz
+            datos = self.extraer_datos_factura(pdf)
+            self.datos_actuales.append(datos)
+            self.progress_bar["value"] = idx
+
+        self.mostrar_datos_en_tabla(self.datos_actuales)
+
+        self.estado_label.config(text="Procesamiento completado.")
+        self.progress_bar["value"] = 0
+  
+    def autoconfigurar_columnas(self):
+        """Ajusta automáticamente el ancho de las columnas del Treeview según su contenido."""
+        font_actual = tkFont.Font()
+        for col in self.campos:
+            self.tree.column(col, width=font_actual.measure(col) + 40)
+
+        for item in self.tree.get_children():
+            valores = self.tree.item(item)["values"]
+            for i, val in enumerate(valores):
+                col = self.campos[i]
+                ancho = font_actual.measure(str(val)) + 40
+                if self.tree.column(col, option='width') < ancho:
+                    self.tree.column(col, width=ancho)
+
+    def mostrar_datos_en_tabla(self, datos):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+
+        # Crear un diccionario para almacenar los totales por empresa
+        totales_empresas = {}
+
+        # Insertar los datos en el Treeview
+        for i, dato in enumerate(datos):
+            valores = [dato.get(campo, "") for campo in self.campos]
+            tag = "evenrow" if i % 2 == 0 else "oddrow"
+            
+            # Obtener el RUC del Receptor y el Importe Total
+            ruc_receptor = valores[self.campos.index("RUC del Receptor")]
+            importe_total = valores[self.campos.index("Importe Total")]
+
+            try:
+                importe_total = float(importe_total.replace(",", "").replace("S/ ", ""))
+            except ValueError:
+                importe_total = 0.0
+
+            # Acumular el importe total por empresa
+            if ruc_receptor in totales_empresas:
+                totales_empresas[ruc_receptor] += importe_total
+            else:
+                totales_empresas[ruc_receptor] = importe_total
+
+            self.tree.insert('', 'end', values=valores, tags=(tag,))
+
+        # Insertar una fila vacía para la línea negra (para separar totales)
+        self.tree.insert('', 'end', values=[""] * len(self.campos), tags=("linea_negra",))
+
+        # Insertar los totales por empresa en el Treeview
+        for ruc, total in totales_empresas.items():
+            razon_social = self.obtener_razon_social_emisor(ruc)  # Se puede optimizar con cache
+            # Aquí no sumamos estos valores a los totales generales de la barra de estado
+            self.tree.insert('', 'end', values=["", "", "", razon_social, "", f"S/ {total:,.2f}", "", "", "", ""], tags=("totalrow",))
+
+        # Ordenar y sumar los importes, pero sin incluir los totales de los receptores en el cálculo general
+        self.ordenar_y_sumar_importes()
+        self.autoconfigurar_columnas()  # Ajustar columnas
+        self.actualizar_totales_por_empresa()  # Llamada para mostrar los totales en la barra de estado inferior
+
+
+    def _ocr_text(self, page) -> str:
+        """
+        Devuelve texto OCR de una página pdfplumber.
+        Requiere pdf2image + pytesseract, pero si no están instalados
+        se captura la ImportError y retorna cadena vacía.
+        """
+        try:
+            from pdf2image import convert_from_path
+            import pytesseract
+            # page.page_number es 1-based
+            images = convert_from_path(page.pdf.stream.name,
+                                    first_page=page.page_number,
+                                    last_page=page.page_number,
+                                    dpi=300)
+            if images:
+                return pytesseract.image_to_string(images[0], lang="spa")
+        except ImportError:
+            pass  # bibliotecas opcionales no disponibles
+        except Exception as exc:
+            print(f"OCR error: {exc}")
+        return ""
+
+    def extraer_datos_factura(self, pdf_path):
+        patrones = {
+            "RUC del Emisor": r"RUC:\s*(\d{11})",
+            "Fecha de Emisión": r"Fecha de Emisi[oó]n\s?:\s?(\d{2}/\d{2}/\d{4})",
+            "Razón Social del Receptor": r"Señor\(es\)\s?:\s?(.+?)\s+RUC",
+            "RUC del Receptor": r"Señor\(es\)\s?:.*?RUC\s?:\s?(\d{11})",
+            "Importe Total": r"Importe Total\s?:\s?S/\s?([\d,]+\.\d{2})",
+            "Número Correlativo": r"E\d{3}-\d{1,}"
+        }
+        extraido = {campo: "No encontrado" for campo in patrones}
+
+        with pdfplumber.open(pdf_path) as pdf:
+            texto = " ".join([p.extract_text() for p in pdf.pages])
+
+        for campo, patron in patrones.items():
+            match = re.search(patron, texto, re.IGNORECASE | re.DOTALL)
+            if match:
+                extraido[campo] = match.group(1) if campo != "Número Correlativo" else match.group(0)
+
+        ruc_emisor = extraido.get("RUC del Emisor", "No encontrado")
+
+        # Verificar si el RUC existe y obtener la Razón Social
+        if ruc_emisor != "No encontrado":
+            razon_social = self.obtener_razon_social_emisor(ruc_emisor)
+            extraido["Razón Social del Emisor"] = razon_social
+
+            # Consultar deuda solo si no está en el cache
+            if ruc_emisor in self.cache_api:
+                extraido["Deuda Coactiva"] = ""
+                extraido["Total Deuda"] = ""
+                extraido["Registros"] = ""
+            else:
+                estado, total_deuda, registros = self.consultar_deuda(ruc_emisor)
+                extraido["Deuda Coactiva"] = estado
+                extraido["Total Deuda"] = f"S/ {total_deuda:,.2f}"
+                extraido["Registros"] = registros
+                self.cache_api[ruc_emisor] = (estado, total_deuda, registros)
+        else:
+            # Si el RUC no es válido, dejar las columnas relacionadas vacías
+            extraido["Razón Social del Emisor"] = "No encontrado"
+            extraido["Deuda Coactiva"] = ""
+            extraido["Total Deuda"] = ""
+            extraido["Registros"] = ""
+
+        return extraido
+#============= rason social del emisor modificada ==================
+    def obtener_razon_social_emisor(self, ruc_emisor: str) -> str:
+        """
+        Devuelve la razón social del emisor.
+        1) Busca primero en self.df_empresas (cargado en memoria).
+        2) Si no existe, llama a la API y guarda el resultado en memoria + Excel.
+        """
+        # 1) ¿Ya está en el DataFrame en memoria?
+        fila = self.df_empresas[self.df_empresas["RUC del Emisor"] == ruc_emisor]
+        if not fila.empty:
+            return fila.iloc[0]["Razón Social del Emisor"]
+
+        # 2) No está → consultar API
+        try:
+            razon_social = self._consultar_api_ruc(ruc_emisor)
+            # 3) Guardar en DataFrame y persistir
+            self._guardar_nueva_empresa(ruc_emisor, razon_social)
+            return razon_social
+        except requests.RequestException as e:
+            # Si la consulta a la API falla, manejar la excepción y mostrar un mensaje
+            messagebox.showerror("Error API", f"Error al consultar la API: {e}")
+            return "Error en la consulta"
+
+    def consultar_deuda(self, ruc):
+        """Consulta la deuda coactiva del emisor y actualiza el contador.
+        Si no se encuentra deuda o hay error, devuelve 'SIN DEUDA' sin mostrar advertencias.
+        """
+        if ruc in self.cache_api:
+            return self.cache_api[ruc]
+
+        try:
+            payload = json.dumps({"ruc": ruc})
+            headers = {
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_token}"
+            }
+
+            response = requests.post(self.api_endpoint_deuda, headers=headers, data=payload, timeout=10)
+            response.raise_for_status()
+            data = response.json()
+
+            # Validar que la respuesta contenga la estructura esperada
+            if data.get("success") and isinstance(data.get("data"), list):
+                deuda_data = data["data"]
+
+                # Si la API responde pero no hay registros o el total es 0 → sin deuda
+                if not deuda_data:
+                    resultado = ("SIN DEUDA", 0.0, 0)
+                else:
+                    total_deuda = sum(float(item.get("monto", 0)) for item in deuda_data)
+                    registros = len(deuda_data)
+                    estado = "CON DEUDA" if total_deuda > 0 else "SIN DEUDA"
+                    resultado = (estado, total_deuda, registros)
+
+                # Actualizar contadores solo si hubo respuesta válida
+                self.api_calls["deuda_coactiva"] += 1
+                self.api_calls["total_s"] += resultado[1]
+                self.api_calls["registros"] += resultado[2]
+                self.actualizar_contadores()
+
+                # Guardar en caché y retornar
+                self.cache_api[ruc] = resultado
+                return resultado
+
+            # Si la API responde con success=False o sin data → SIN DEUDA
+            return "SIN DEUDA", 0.0, 0
+
+        except requests.RequestException:
+            # Error de conexión, timeout, etc. → también SIN DEUDA, sin advertencia
+            return "SIN DEUDA", 0.0, 0
+
+
+    def modificar_api(self):
+        ventana_api = tk.Toplevel(self.root)
+        ventana_api.title("Modificar Configuración de API")
+        
+        tk.Label(ventana_api, text="Token de API:").grid(row=0, column=0, padx=10, pady=5)
+        tk.Label(ventana_api, text="Endpoint de API RUC:").grid(row=1, column=0, padx=10, pady=5)
+        tk.Label(ventana_api, text="Endpoint de API Deuda:").grid(row=2, column=0, padx=10, pady=5)
+
+        entry_token = tk.Entry(ventana_api, width=50)
+        entry_token.insert(0, self.api_token)
+        entry_token.grid(row=0, column=1, padx=10, pady=5)
+
+        entry_endpoint_ruc = tk.Entry(ventana_api, width=50)
+        entry_endpoint_ruc.insert(0, self.api_endpoint_ruc)
+        entry_endpoint_ruc.grid(row=1, column=1, padx=10, pady=5)
+
+        entry_endpoint_deuda = tk.Entry(ventana_api, width=50)
+        entry_endpoint_deuda.insert(0, self.api_endpoint_deuda)
+        entry_endpoint_deuda.grid(row=2, column=1, padx=10, pady=5)
+
+        def guardar_configuracion():
+            self.api_token = entry_token.get()
+            self.api_endpoint_ruc = entry_endpoint_ruc.get()
+            self.api_endpoint_deuda = entry_endpoint_deuda.get()
+            messagebox.showinfo("Configuración", "Configuración actualizada.")
+            ventana_api.destroy()
+
+        tk.Button(ventana_api, text="Guardar", command=guardar_configuracion).grid(row=3, column=1, pady=10)
+
+    def mostrar_empresas(self):
+        # Verificar si el archivo empresas.xlsx existe
+        if not os.path.exists(self.empresas_file_path):
+            # Crear un archivo vacío con las columnas necesarias si no existe
+            columnas = ["RUC del Emisor", "Razón Social del Emisor"]
+            pd.DataFrame(columns=columnas).to_excel(self.empresas_file_path, index=False)
+            messagebox.showinfo("Información", "El archivo empresas.xlsx no existía y se ha creado uno vacío.")
+
+        try:
+            # Cargar el archivo de empresas
+            df_empresas = pd.read_excel(self.empresas_file_path)
+
+            # Verificar si las columnas requeridas existen en el archivo
+            if "RUC del Emisor" not in df_empresas.columns or "Razón Social del Emisor" not in df_empresas.columns:
+                raise ValueError("El archivo empresas.xlsx no tiene las columnas requeridas.")
+
+            # Crear una nueva ventana flotante
+            ventana_empresas = tk.Toplevel(self.root)
+            ventana_empresas.title("Empresas Registradas")
+            ventana_empresas.geometry("800x600")
+
+            # Crear un frame para la tabla
+            frame_tabla_empresas = ttk.Frame(ventana_empresas)
+            frame_tabla_empresas.pack(fill=tk.BOTH, expand=True)
+
+            # Crear la tabla de empresas
+            tree_empresas = ttk.Treeview(frame_tabla_empresas, columns=["RUC del Emisor", "Razón Social del Emisor"], show='headings')
+            tree_empresas.heading("RUC del Emisor", text="RUC del Emisor")
+            tree_empresas.heading("Razón Social del Emisor", text="Razón Social del Emisor")
+            tree_empresas.column("RUC del Emisor", minwidth=100, width=150, stretch=True)
+            tree_empresas.column("Razón Social del Emisor", minwidth=100, width=250, stretch=True)
+            tree_empresas.pack(fill=tk.BOTH, expand=True)
+
+            # Insertar los registros en la tabla
+            for _, row in df_empresas.iterrows():
+                tree_empresas.insert('', 'end', values=(row["RUC del Emisor"], row["Razón Social del Emisor"]))
+
+            # Crear un scrollbar vertical
+            scrollbar_y = ttk.Scrollbar(frame_tabla_empresas, orient=tk.VERTICAL, command=tree_empresas.yview)
+            scrollbar_y.pack(side=tk.RIGHT, fill=tk.Y)
+            tree_empresas.configure(yscrollcommand=scrollbar_y.set)
+
+            # Función para eliminar duplicados
+            def eliminar_duplicados():
+                df_empresas_sin_duplicados = df_empresas.drop_duplicates(subset=["RUC del Emisor"], keep="first")
+
+                # Limpiar la tabla
+                for row in tree_empresas.get_children():
+                    tree_empresas.delete(row)
+
+                # Volver a insertar los registros sin duplicados
+                for _, row in df_empresas_sin_duplicados.iterrows():
+                    tree_empresas.insert('', 'end', values=(row["RUC del Emisor"], row["Razón Social del Emisor"]))
+
+                # Actualizar el archivo Excel
+                df_empresas_sin_duplicados.to_excel(self.empresas_file_path, index=False)
+                messagebox.showinfo("Información", "Duplicados eliminados correctamente")
+
+            # Función para exportar los registros
+            def exportar_registros():
+                archivo_guardado = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Archivos Excel", "*.xlsx")])
+                if archivo_guardado:
+                    df_empresas.to_excel(archivo_guardado, index=False)
+                    messagebox.showinfo("Información", f"Datos exportados a {archivo_guardado}")
+
+            # Función para agregar una nueva empresa
+            def agregar_empresa():
+                ruc_nuevo = simpledialog.askstring("Agregar Empresa", "Ingrese el RUC:")
+                razon_social_nueva = simpledialog.askstring("Agregar Empresa", "Ingrese la Razón Social:")
+                if ruc_nuevo and razon_social_nueva:
+                    # Validar que el RUC no esté duplicado
+                    if ruc_nuevo in df_empresas["RUC del Emisor"].values:
+                        messagebox.showerror("Error", "El RUC ya existe.")
+                    else:
+                        # Agregar nuevo registro al DataFrame y actualizar el archivo
+                        nuevo_registro = pd.DataFrame({"RUC del Emisor": [ruc_nuevo], "Razón Social del Emisor": [razon_social_nueva]})
+                        df_empresas_actualizado = pd.concat([df_empresas, nuevo_registro], ignore_index=True)
+                        df_empresas_actualizado.to_excel(self.empresas_file_path, index=False)
+                        # Actualizar la tabla visual
+                        tree_empresas.insert('', 'end', values=(ruc_nuevo, razon_social_nueva))
+                        messagebox.showinfo("Éxito", "Empresa agregada correctamente.")
+
+            # Crear un frame para los botones
+            frame_botones = tk.Frame(ventana_empresas)
+            frame_botones.pack(fill=tk.X, padx=10, pady=10)
+
+            # Crear los botones y empaquetarlos
+            btn_eliminar_duplicados = tk.Button(frame_botones, text="Quitar Duplicados", command=eliminar_duplicados)
+            btn_eliminar_duplicados.pack(side=tk.LEFT, padx=10)
+
+            btn_exportar = tk.Button(frame_botones, text="Exportar Registros", command=exportar_registros)
+            btn_exportar.pack(side=tk.LEFT, padx=10)
+
+            btn_agregar_empresa = tk.Button(frame_botones, text="Agregar Empresa", command=agregar_empresa)
+            btn_agregar_empresa.pack(side=tk.LEFT, padx=10)
+
+        except ValueError as e:
+            messagebox.showerror("Error", f"Formato del archivo incorrecto: {e}")
+        except Exception as e:
+            messagebox.showerror("Error", f"No se pudo cargar el archivo empresas.xlsx: {e}")
+
+    def ordenar_y_sumar_importes(self):
+        total_importe = 0
+        total_deuda = 0
+        registros = 0
+
+        for row in self.tree.get_children():
+            try:
+                # Sumar "Importe Total"
+                importe_total = self.tree.item(row)["values"][self.campos.index("Importe Total")]
+                total_importe += float(importe_total.replace(',', ''))
+
+                # Sumar "Total Deuda"
+                total_deuda_str = self.tree.item(row)["values"][self.campos.index("Total Deuda")]
+                total_deuda += float(total_deuda_str.replace("S/ ", "").replace(",", ""))
+                
+                registros += 1
+            except (ValueError, IndexError):
+                pass
+
+        # Actualizar las etiquetas con los totales
+        self.total_label.config(text=f"Total Importe: S/ {total_importe:,.2f}")
+        self.registros_label.config(text=f"Registros: {registros}")
+        self.total_deuda_label.config(text=f"Total Deuda: S/ {total_deuda:,.2f}")
+
+    def guardar_datos_actuales(self):
+        # Guardar los datos actuales en un archivo Excel
+        try:
+            # Obtener los datos de la tabla
+            datos = []
+            for row in self.tree.get_children():
+                valores = self.tree.item(row)["values"]
+                datos.append(valores)
+
+            # Crear un DataFrame a partir de los datos
+            df_guardar = pd.DataFrame(datos, columns=self.campos)
+
+             # Convertir la columna "Importe Total" a formato numérico (eliminar comas y convertir a float)
+            df_guardar["Importe Total"] = pd.to_numeric(
+                df_guardar["Importe Total"].apply(lambda x: str(x).replace(",", "") if pd.notna(x) else 0),
+                errors="coerce"
+            )
+
+            # Calcular la suma del "Importe Total"
+            suma_importe_total = df_guardar["Importe Total"].sum()
+
+            # Agregar una fila para la suma
+            df_guardar = pd.concat([
+                df_guardar,
+                pd.DataFrame({
+                    "RUC del Emisor": ["TOTAL"],
+                    "Importe Total": [suma_importe_total]
+                })
+            ], ignore_index=True)
+
+            # Guardar los datos en el archivo Excel
+            archivo_guardado = filedialog.asksaveasfilename(defaultextension=".xlsx", filetypes=[("Archivos Excel", "*.xlsx")])
+            if archivo_guardado:
+                # Guardar el DataFrame en el archivo de Excel
+                df_guardar.to_excel(archivo_guardado, index=False)
+
+                # Autoajustar el tamaño de las columnas
+                wb = load_workbook(archivo_guardado)
+                hoja = wb.active
+                for col in hoja.columns:
+                    max_length = 0
+                    column = col[0].column_letter  # Get the column name
+                    for cell in col:
+                        try:
+                            if len(str(cell.value)) > max_length:
+                                max_length = len(cell.value)
+                        except:
+                            pass
+                    adjusted_width = (max_length + 2)
+                    hoja.column_dimensions[column].width = adjusted_width
+
+                # Guardar los cambios en el archivo
+                wb.save(archivo_guardado)
+
+                # Mostrar mensaje de éxito
+                messagebox.showinfo("Guardar", f"Los datos han sido guardados exitosamente en {archivo_guardado}.")
+
+                # Preguntar si se desea abrir el archivo guardado
+                abrir = messagebox.askyesno("Abrir Archivo", "¿Deseas abrir el archivo guardado?")
+                if abrir:
+                    # Abrir el archivo automáticamente después de guardarlo
+                    subprocess.Popen(['start', archivo_guardado], shell=True)
+        except Exception as e:
+            messagebox.showerror("Error", f"Hubo un problema al guardar el archivo: {e}")    
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = FacturaExtractorApp(root)
+    try:
+        root.mainloop()
+    except Exception as e:
+        print(f"Error durante la ejecución: {e}")
